@@ -40,7 +40,7 @@ question
 [3] hybrid retrieval ── BM25 ranking + hashed n-gram vector ranking ── RRF fusion ── top-5
    │
    ▼
-[4] understand the question ── intent (tuition / hostel / deposit / last date / bond penalty / bond service)
+[4] understand the question ── intent (tuition/hostel/deposit/last date/bond penalty/bond service)
    │                          college (alias match: exactly one required)
    ▼
 [5] pick evidence ── only retrieved top-5 docs with the right type + college + session

@@ -1,0 +1,636 @@
+<html><head><meta charset="utf-8"><style>
+body { font-family: Arial; font-size: 10.5pt; line-height: 1.35; color: #1a1a1a; }
+h1 { font-family: Arial; font-size: 20pt; color: #1F3864; border-bottom: 2px solid #1F3864; padding-bottom: 4pt; }
+h2 { font-family: Arial; font-size: 14pt; color: #1F3864; margin-top: 16pt; }
+h3 { font-family: Arial; font-size: 11.5pt; color: #2E5597; margin-top: 10pt; }
+p, li { font-family: Arial; font-size: 10.5pt; }
+code { font-family: Consolas; font-size: 9pt; color: #8B1A1A; }
+pre { font-family: Consolas; font-size: 8.5pt; background: #F2F2F2; border: 1px solid #D0D0D0; padding: 6pt; }
+pre code { color: #1a1a1a; }
+table { border-collapse: collapse; width: 100%; margin: 6pt 0; }
+th { background: #1F3864; color: #FFFFFF; font-family: Arial; font-size: 9pt; padding: 3pt; border: 1px solid #8EA9DB; text-align: left; }
+td { font-family: Arial; font-size: 9pt; padding: 3pt; border: 1px solid #BFBFBF; vertical-align: top; }
+hr { border: 0; border-top: 1px solid #BFBFBF; }
+</style></head><body><h1>How the CGPRR Part E prototype works</h1>
+<p>This document explains the code in detail: what each module does, how a question becomes a cited answer, how the numeric guard and refusals work, how the metrics are computed, and how resume matching stays fair. The short <code>README.md</code> covers setup only. All example outputs here are copied from real runs of this code.</p>
+<hr />
+<h2>1. At a glance</h2>
+<table>
+<thead>
+<tr>
+<th>Part</th>
+<th>File</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Data</td>
+<td><code>data.py</code></td>
+<td>Synthetic corpus (28 documents), 40 evaluation questions, 30 resumes, 5 jobs</td>
+</tr>
+<tr>
+<td>E1</td>
+<td><code>qa.py</code></td>
+<td>Hybrid retrieval, grounded answers with citations, refusal logic, numeric guard</td>
+</tr>
+<tr>
+<td>E2</td>
+<td><code>evaluate.py</code></td>
+<td>Runs the 40 questions and prints 5 metrics with numerators and denominators</td>
+</tr>
+<tr>
+<td>E3</td>
+<td><code>matcher.py</code></td>
+<td>Resume-job scoring, ranking, two-line explanations, fairness report, invariance checks</td>
+</tr>
+<tr>
+<td>E4</td>
+<td><code>run_demo.py</code>, <code>tests/</code></td>
+<td>One-command demo and 17 unit tests</td>
+</tr>
+</tbody>
+</table>
+<pre><code>python cgprr_prototype/run_demo.py                  # everything
+python -m unittest discover -s cgprr_prototype/tests
+python cgprr_prototype/evaluate.py                  # E2 only
+python cgprr_prototype/matcher.py                   # E3 full rankings only
+</code></pre>
+<p>The prototype needs only the Python 3.10+ standard library. It needs no network, GPU, API key or model download. Every module adds its own folder to <code>sys.path</code>, so the commands work from the project root and from inside <code>cgprr_prototype/</code>.</p>
+<hr />
+<h2>2. End-to-end flow of one question</h2>
+<pre><code>question
+   │
+   ▼
+[1] normalise ── lowercase, tokenise, alias map (Hindi/Bengali -&gt; English), drop stop-words
+   │            parse session &quot;2026/27&quot;, &quot;2026-2027&quot; -&gt; &quot;2026-27&quot;
+   ▼
+[2] session filter ── remove documents of any OTHER session (before ranking)
+   │
+   ▼
+[3] hybrid retrieval ── BM25 ranking + hashed n-gram vector ranking ── RRF fusion ── top-5
+   │
+   ▼
+[4] understand the question ── intent (tuition / hostel / deposit / last date / bond penalty / bond service)
+   │                          college (alias match: exactly one required)
+   ▼
+[5] pick evidence ── only retrieved top-5 docs with the right type + college + session
+   │
+   ▼
+[6] coverage check ── every content word of the question must appear in the evidence
+   │
+   ▼
+[7] extract + compose ── regex pulls the exact field; template writes a short answer with [DOC-ID]
+   │
+   ▼
+[8] numeric guard ── every number must exist in the CITED docs; cited docs must match the session
+   │
+   ▼
+answer with citations  ──or──  &quot;I cannot answer this from the available documents: &lt;reason&gt;.&quot;
+</code></pre>
+<p>If any step from [4] to [8] fails, the result is a refusal. The system never falls back to a best guess.</p>
+<hr />
+<h2>3. <code>data.py</code> – the synthetic data</h2>
+<h3>3.1 Corpus (28 documents)</h3>
+<table>
+<thead>
+<tr>
+<th>Type</th>
+<th>Count</th>
+<th>IDs</th>
+<th>Content</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Fee notice</td>
+<td>12</td>
+<td><code>FEE-&lt;COL&gt;-&lt;SESSION&gt;</code> e.g. <code>FEE-ARV-2025-26</code></td>
+<td>6 colleges × 2 sessions. Each states tuition, hostel fee, caution deposit and last date. The figures differ between sessions.</td>
+</tr>
+<tr>
+<td>Bond</td>
+<td>4</td>
+<td><code>BOND-ARV</code>, <code>BOND-SUN</code>, <code>BOND-DEC</code>, <code>BOND-NAR</code></td>
+<td>Service years and penalty. No session. GNG and KAV deliberately have <strong>no</strong> bond, so those bond questions must be refused.</td>
+</tr>
+<tr>
+<td>Noise</td>
+<td>12</td>
+<td><code>NOISE-01</code>…<code>NOISE-12</code></td>
+<td>Hostel rules, library, anti-ragging, sports meet, canteen and so on.</td>
+</tr>
+</tbody>
+</table>
+<p>The distractors are chosen to be hard:
+- <code>NOISE-05</code> is a <strong>B.Tech</strong> fee notice from <em>Deccan Institute of Technology</em> for session 2025-26. It shares "Deccan", "tuition fee" and the session with the real Deccan notice.
+- <code>NOISE-06</code> is a <strong>nursing</strong> college fee notice named <em>Kaveri</em>.
+- <code>NOISE-01</code> covers Aravalli <strong>hostel</strong> rules and contains numbers (10 PM, 4 PM).</p>
+<p>Fee lines use Indian digit grouping (<code>Rs 7,50,000</code>), so the number extractor must handle it.</p>
+<p>A fee document looks like this:</p>
+<pre><code>Fee Notice - Aravalli Medical College, Jaipur.
+Session 2025-26. Programme: MBBS.
+Annual tuition fee (MBBS): Rs 7,50,000
+Hostel fee (per year): Rs 1,20,000
+Caution deposit (refundable): Rs 25,000
+Last date for payment: 14 August 2025
+</code></pre>
+<h3>3.2 Colleges and aliases</h3>
+<p>Each <code>College</code> has a short ID (ARV, GNG, SUN, DEC, KAV, NAR) and a tuple of lowercase <strong>aliases</strong> used to detect it in questions. For example, <code>("ganga", "gonga")</code> includes the Bengali pronunciation. <code>kaberi</code> is deliberately <strong>not</strong> an alias of Kaveri; see the known failure in §6.4.</p>
+<h3>3.3 Evaluation cases (40)</h3>
+<p><code>EvalCase(case_id, query, language, answerable, gold_doc_ids, expected_numbers, note)</code>.
+- 30 answerable and 10 unanswerable. 18 are in Romanised Hindi (<code>hi-rom</code>) or Bengali (<code>bn-rom</code>).
+- <code>expected_numbers</code> stores the gold figure as digits without commas, e.g. <code>"750000"</code>. The values are <strong>derived from the same fee and bond tables</strong> that generate the documents, so they cannot drift.
+- The unanswerable cases each test one failure mode: an absent detail (NRI quota, MD fee, management quota, Wi-Fi), an absent session (2027-28, 2024-25), an absent bond (GNG, KAV), an unknown college (Himalaya) and a cross-institution distractor (B.Tech).</p>
+<h3>3.4 Resumes (30) and jobs (5)</h3>
+<p><code>build_resumes()</code> uses <code>random.Random(20251127)</code>, a fixed seed, so the same 30 resumes are produced on every run. Each <code>Resume</code> has:
+- <strong>Fields used for matching:</strong> specialty, degree, <code>years_clinical_experience</code>, <code>clinical_skills</code>.
+- <strong>Fields never used for matching:</strong> <code>group</code> (GroupA/GroupB), <code>maternity_or_caregiving_leave_months</code>, <code>career_gap_reason</code>.</p>
+<p>The jobs are J1 Cardiologist, J2 Paediatrician, J3 General Surgeon, J4 Anaesthesiologist and J5 Obstetrician and Gynaecologist. Each states a specialty, a minimum degree, minimum years, required skills and optional related specialties that earn partial credit.</p>
+<hr />
+<h2>4. <code>qa.py</code> – grounded question answering</h2>
+<h3>4.1 Normalisation</h3>
+<ul>
+<li><code>tokenize(text)</code> lowercases the text, splits on <code>[a-z0-9]+</code> and maps each token through <code>ALIASES</code>. One alias can expand to several tokens, e.g. <code>deadline -&gt; "last date"</code>.</li>
+<li><code>content_tokens(text)</code> additionally drops <code>STOPWORDS</code> (English, Hindi and Bengali function words such as <em>ki, ka, hai, mein, er, koto, kobe</em>) and single characters.</li>
+<li><strong>Documents and questions go through the same function</strong>, so they meet in the same vocabulary.</li>
+</ul>
+<p>Examples from the alias table:</p>
+<table>
+<thead>
+<tr>
+<th>Surface word (language)</th>
+<th>Becomes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>fees, charges, shulk (hi), khoroch (bn)</td>
+<td><code>fee</code></td>
+</tr>
+<tr>
+<td>padhai (hi)</td>
+<td><code>tuition</code></td>
+</tr>
+<tr>
+<td>chhatrawas (hi), chhatrabas (bn)</td>
+<td><code>hostel</code></td>
+</tr>
+<tr>
+<td>jurmana (hi), jorimana (bn), fine</td>
+<td><code>penalty</code></td>
+</tr>
+<tr>
+<td>zamanat (hi), joma (bn), security</td>
+<td><code>deposit</code></td>
+</tr>
+<tr>
+<td>saal (hi), bochor (bn)</td>
+<td><code>years</code></td>
+</tr>
+<tr>
+<td>seva (hi), sheba (bn)</td>
+<td><code>service</code></td>
+</tr>
+<tr>
+<td>shesh (bn) / antim (hi) + tarikh / tithi</td>
+<td><code>last</code> + <code>date</code></td>
+</tr>
+</tbody>
+</table>
+<p><code>parse_session(text)</code> uses the regex <code>(20\d{2})\s*[-/]\s*(\d{2}|\d{4})</code> and accepts <code>2025-26</code>, <code>2025/26</code> and <code>2025-2026</code>. It returns the canonical form <code>2025-26</code>. A pair whose end year is not start+1 is rejected (returns <code>None</code>).</p>
+<h3>4.2 Session filter (before ranking)</h3>
+<p><code>HybridRetriever.candidate_ids(session)</code> keeps a document if the question has no session, <strong>or</strong> the document has no session (bonds, noise), <strong>or</strong> the sessions match. In the traces below, a session question searches 22 of the 28 documents. The six fee notices of the other session are removed <strong>before any score is computed</strong>, so a wrong-session fee can never outrank the right one. This is the fix for Incident 1, where a figure came from a different notice.</p>
+<h3>4.3 BM25 (lexical)</h3>
+<p>Classic Okapi BM25 over whole documents (title + text), with <code>k1 = 1.5</code> and <code>b = 0.75</code>:</p>
+<pre><code>score(q, d) = Σ_t∈q  IDF(t) · tf(t,d)·(k1+1) / ( tf(t,d) + k1·(1 − b + b·|d|/avgdl) )
+IDF(t)      = ln(1 + (N − df(t) + 0.5) / (df(t) + 0.5))
+</code></pre>
+<p>IDF is computed over the full corpus. Scoring runs only over the session-filtered candidates.</p>
+<h3>4.4 Hashed n-gram vectors (the dense-style half)</h3>
+<p><code>HashedNgramVectorizer</code> turns text into a 4,096-dimensional vector without any model:
+1. <strong>Features:</strong> word unigrams (<code>w:hostel</code>), word bigrams (<code>b:hostel_fee</code>) and character 3-grams of each word with boundary marks (<code>#ka</code>, <code>kav</code>, <code>ave</code>, <code>ver</code>, <code>eri</code>, <code>ri#</code>).
+2. <strong>Hashing:</strong> <code>hashlib.blake2b(feature)</code> gives a stable digest. Its first 4 bytes, modulo 4,096, give the dimension, and one bit gives the sign (±1), which reduces collision bias.
+3. <strong>Weighting:</strong> <code>1 + ln(count)</code> (sublinear term frequency), then L2-normalised.
+4. <strong>Similarity:</strong> cosine similarity, computed as the dot product of the two unit vectors.</p>
+<p><strong>Why <code>hashlib</code> and not <code>hash()</code>:</strong> Python salts the built-in <code>hash()</code> for strings per process (PYTHONHASHSEED). Vectors would change between runs. <code>blake2b</code> is identical everywhere; the determinism check ran the demo with two different hash seeds and got byte-identical output.</p>
+<p><strong>What it is not:</strong> these vectors capture spelling and sub-word overlap, not meaning. That is why they help with transliteration variants (see the <em>Kaberi</em> trace) but would not match synonyms the alias table lacks. A neural embedding model can replace this class without changing anything else (§10).</p>
+<h3>4.5 Reciprocal Rank Fusion</h3>
+<p>The BM25 ranking and the vector ranking are merged with RRF:</p>
+<pre><code>RRF(d) = Σ over rankings  1 / (k + rank(d)),   k = 60
+</code></pre>
+<p>Documents with zero BM25 score or non-positive cosine similarity are left out of that ranking. Ties are broken by <code>doc_id</code>, so the order is fully deterministic. RRF uses <strong>ranks, not raw scores</strong>, so BM25 scores (around 0–9) and cosine scores (0–1) never need to be put on the same scale. A document ranked first by both lists scores 1/61 + 1/61 = <strong>0.032787</strong>, which is exactly the top score in the trace below.</p>
+<h3>4.6 Understanding the question</h3>
+<p><code>detect_intent(tokens)</code> applies rules in priority order:</p>
+<table>
+<thead>
+<tr>
+<th>Priority</th>
+<th>Condition on normalised tokens</th>
+<th>Intent</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td><code>last</code> and <code>date</code></td>
+<td><code>last_date</code></td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>bond</code> and (<code>penalty</code> or <code>broken</code>)</td>
+<td><code>bond_penalty</code></td>
+</tr>
+<tr>
+<td>3</td>
+<td><code>bond</code> and (<code>years</code>/<code>service</code>/<code>obligation</code>/<code>duration</code>)</td>
+<td><code>bond_service</code></td>
+</tr>
+<tr>
+<td>4</td>
+<td><code>bond</code> alone</td>
+<td><code>bond_penalty</code></td>
+</tr>
+<tr>
+<td>5</td>
+<td><code>deposit</code> or <code>caution</code></td>
+<td><code>deposit</code></td>
+</tr>
+<tr>
+<td>6</td>
+<td><code>hostel</code></td>
+<td><code>hostel</code></td>
+</tr>
+<tr>
+<td>7</td>
+<td><code>tuition</code> or <code>fee</code></td>
+<td><code>tuition</code></td>
+</tr>
+</tbody>
+</table>
+<p>The order matters. <em>"fee joma dewar shesh tarikh kobe"</em> contains both <code>deposit</code> (joma) and <code>last date</code>, and is correctly read as a question about the date.</p>
+<p><code>detect_colleges(tokens)</code> returns every college whose alias appears. <strong>Exactly one</strong> is required. Zero or more than one is a refusal.</p>
+<h3>4.7 Choosing evidence and the coverage check</h3>
+<ul>
+<li><strong>Evidence = retrieved top-5 ∩ correct document type ∩ correct college ∩ correct session.</strong> A document that retrieval did not return can never be used, so retrieval quality really limits answer quality.</li>
+<li><strong>Coverage check:</strong> every content token in the question must appear in the evidence text. The exemptions are generic words (<code>medical</code>, <code>college</code>, <code>institute</code>, <code>sciences</code>, <code>session</code>, <code>fee</code>, <code>amount</code>) and digits. This rule is what stops <em>"NRI quota fee at Aravalli 2025-26"</em> from being answered with the ordinary tuition fee: <code>nri</code> and <code>quota</code> are not in the evidence, so the system refuses. The same rule catches <code>md radiology</code>, <code>management quota</code>, <code>wifi</code> and <code>tech</code> (B.Tech).</li>
+</ul>
+<h3>4.8 Extraction and answer composition</h3>
+<p><code>FIELD_PATTERNS</code> maps each intent to (document type, readable label, regex). For example, hostel uses <code>Hostel fee \(per year\):\s*(Rs [\d,]+)</code>. The value is copied <strong>exactly as written</strong> in the source document and placed in a fixed template:</p>
+<pre><code>The hostel fee (per year) at Aravalli Medical College, Jaipur is Rs 1,28,000 for session 2026-27 [FEE-ARV-2026-27].
+</code></pre>
+<p>If the question gives no session, both sessions are listed, each with its own citation. The answer is a short sentence, never the whole document.</p>
+<h3>4.9 Numeric guard – <code>verify_numbers(answer, cited_doc_ids, docs, query_session)</code></h3>
+<ol>
+<li>Remove <code>[DOC-ID]</code> citations, because the IDs themselves contain digits.</li>
+<li>Extract numbers with <code>\d[\d,]*(?:\.\d+)?</code> and normalise them: commas removed, leading zeros stripped, trailing decimal zeros dropped. So <code>7,50,000</code> becomes <code>750000</code>.</li>
+<li><strong>Reject</strong> if any of the following is true:
+   - a cited ID does not exist;
+   - the answer has numbers but no citation;
+   - a cited session-specific document belongs to a different session than the one asked about;
+   - any number in the answer is missing from the text of the <strong>cited</strong> documents. Numbers in other documents, even retrieved ones, do not count.</li>
+<li>Return a <code>NumericCheck(passed, checked_numbers, unverified_numbers, reasons)</code>.</li>
+</ol>
+<p>The guard runs <strong>after</strong> composition, as the final gate. In this prototype the template copies values from the source, so the guard should always pass. Its job is to make that guarantee <strong>independent of the generator</strong>. If the template is replaced by an LLM, a made-up or cross-document figure is blocked even when the text reads fluently.</p>
+<h3>4.10 All refusal paths</h3>
+<table>
+<thead>
+<tr>
+<th>Stage</th>
+<th>Refusal reason (text shown to the user)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Intent</td>
+<td>the question type is not supported</td>
+</tr>
+<tr>
+<td>College</td>
+<td>no known college could be identified / mentions more than one college</td>
+</tr>
+<tr>
+<td>Evidence</td>
+<td>no retrieved document states the <code>&lt;field&gt;</code> for <code>&lt;college&gt;</code> (session …)</td>
+</tr>
+<tr>
+<td>Coverage</td>
+<td>the documents do not cover the requested detail (<code>&lt;words&gt;</code>)</td>
+</tr>
+<tr>
+<td>Extraction</td>
+<td>document X does not state the <code>&lt;field&gt;</code></td>
+</tr>
+<tr>
+<td>Guard</td>
+<td>numeric guard rejected the draft answer (<code>&lt;reasons&gt;</code>)</td>
+</tr>
+</tbody>
+</table>
+<p>Refusal text never contains a fee or bond figure, though it may repeat the session the user asked for. A unit test checks a refusal for leaked numbers.</p>
+<hr />
+<h2>5. Real traces</h2>
+<p><strong>A. Romanised Hindi, answered</strong></p>
+<pre><code>QUERY: Aravalli Medical College ki hostel fees kitni hai 2026-27 mein?
+ tokens: ['aravalli','medical','college','hostel','fee','2026','27']  session: 2026-27
+ candidates after session filter: 22 of 28
+ BM25 top3: FEE-ARV-2026-27 8.08, NOISE-06 6.00, FEE-SUN-2026-27 5.66
+ Vec  top3: FEE-ARV-2026-27 0.565, NOISE-01 0.562, FEE-SUN-2026-27 0.454
+ RRF top-5: FEE-ARV-2026-27 (0.032787), FEE-DEC-2026-27, NOISE-06, FEE-SUN-2026-27, FEE-NAR-2026-27
+ intent: hostel  colleges: ['ARV']
+ ANSWER: The hostel fee (per year) at Aravalli Medical College, Jaipur is Rs 1,28,000 for session 2026-27 [FEE-ARV-2026-27].
+ guard: passed, checked ['128000','2026','27']
+</code></pre>
+<p>The nursing notice (NOISE-06) and the hostel-rules distractor rank highly but are ignored: they are the wrong document type or the wrong college.</p>
+<p><strong>B. Detail not in the sources: refused by the coverage check</strong></p>
+<pre><code>QUERY: What is the NRI quota fee at Aravalli Medical College for 2025-26?
+ retrieval rank 1: FEE-ARV-2025-26 (the right college and session)
+ ANSWER: I cannot answer this from the available documents: the documents do not cover the requested detail (nri, quota).
+</code></pre>
+<p>Retrieval succeeded, but answering would have given the regular fee as if it were the NRI fee.</p>
+<p><strong>C. No bond document: refused at the evidence step</strong></p>
+<pre><code>QUERY: What is the service bond penalty at Ganga Institute of Medical Sciences?
+ retrieved: BOND-ARV, NOISE-12, NOISE-02, BOND-NAR, BOND-DEC   (other colleges' bonds!)
+ ANSWER: I cannot answer ... no retrieved document states the service bond penalty for Ganga Institute of Medical Sciences.
+</code></pre>
+<p>This is the shape of Incident 1: bonds from other institutions were retrieved. Because the college must match, none of them can be used.</p>
+<p><strong>D. The known failure (Q30)</strong></p>
+<pre><code>QUERY: Kaberi Medical College er hostel fee koto 2026-27?
+ BM25 top3: NOISE-06, FEE-SUN-2026-27, FEE-NAR-2026-27     &lt;- lexical search misses &quot;kaberi&quot;
+ Vec  top3: FEE-KAV-2026-27 0.508, ...                     &lt;- char 3-grams 'eri','ri#' rescue it
+ RRF rank 1: FEE-KAV-2026-27
+ colleges: []   -&gt; refused: no known college could be identified
+</code></pre>
+<p>Retrieval found the right document, but the answer step refused. This is why retrieval metrics and answer metrics are reported separately.</p>
+<hr />
+<h2>6. <code>evaluate.py</code> – metrics</h2>
+<h3>6.1 Procedure</h3>
+<p>For each of the 40 cases, the script calls <code>qa.answer(query)</code> for the decision and citations, and separately calls <code>retriever.retrieve(query, top_k=10)</code> for the ranking metrics.</p>
+<h3>6.2 Definitions</h3>
+<table>
+<thead>
+<tr>
+<th>Metric</th>
+<th>Measures</th>
+<th>Denominator</th>
+<th>Per case</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Recall@5</td>
+<td>retrieval</td>
+<td>30 answerable</td>
+<td>|gold ∩ top-5| / |gold|</td>
+</tr>
+<tr>
+<td>MRR (top-10)</td>
+<td>retrieval</td>
+<td>30 answerable</td>
+<td>1/rank of the first gold doc, 0 if absent</td>
+</tr>
+<tr>
+<td>Citation precision</td>
+<td>answer</td>
+<td>all citations emitted (40 cases)</td>
+<td>a citation is correct only if it is a gold doc of that case. Any citation on an unanswerable case is wrong.</td>
+</tr>
+<tr>
+<td>Numeric faithfulness</td>
+<td>answer</td>
+<td>30 answerable</td>
+<td>1 only if an answer was given <strong>and</strong> it contains every expected figure <strong>and</strong> every number in it occurs in the case's gold docs. Refusals count as 0; nothing is skipped.</td>
+</tr>
+<tr>
+<td>Refusal accuracy</td>
+<td>decision</td>
+<td>all 40</td>
+<td>refused when unanswerable, answered when answerable</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Numeric faithfulness is an <strong>independent re-check</strong> against the gold documents. It does not trust the pipeline's own guard flag.</li>
+<li><code>Metric.value</code> returns <code>None</code> when the denominator is 0, and the table prints <code>n/a</code>, so there is never a division by zero.</li>
+</ul>
+<h3>6.3 Actual results</h3>
+<pre><code>Recall@5                       1.000   30/30
+MRR (top-10)                   0.983   29.50/30
+Citation Precision             1.000   29/29
+Numeric-Faithfulness Rate      0.967   29/30
+Refusal Accuracy               0.975   39/40
+</code></pre>
+<p>All 10 unanswerable questions are refused. The only error is the false refusal on Q30. These scores are high mainly because the corpus is small and templated; read them as a check that the system works, not as a forecast for real PDFs.</p>
+<h3>6.4 Documented unfixed failure (Q30)</h3>
+<p><em>"Kaberi"</em> is the Bengali transliteration of <em>Kaveri</em> and is not in the alias table, so no college is detected. It is left unfixed for two reasons:
+- Adding the one alias would overfit the test set.
+- Fuzzy or phonetic name matching could map an <strong>unknown</strong> college (e.g. "Himalaya", Q35) onto a known one and silently weaken refusals.</p>
+<p>The proper fix is a curated transliteration lexicon plus a confirmation step ("Did you mean Kaveri Medical College?").</p>
+<hr />
+<h2>7. <code>matcher.py</code> – resume matching and fairness</h2>
+<h3>7.1 Whitelisted features</h3>
+<p><code>extract_features(resume)</code> returns a <code>MatchFeatures</code> object with <strong>only</strong> specialty, degree, years of clinical experience and clinical skills. The scorer receives this object, never the <code>Resume</code>. Group, leave months and gap reason therefore <strong>cannot</strong> reach the score: the protection is structural, not just a matter of policy.</p>
+<h3>7.2 Score (0–100)</h3>
+<pre><code>score = 100 × (0.40·specialty + 0.20·degree + 0.20·experience + 0.20·skills)
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Component</th>
+<th>Rule</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>specialty</td>
+<td>1.0 exact; job-defined credit for related specialties (Internal Medicine → Cardiology 0.5; OBGYN ↔ General Surgery 0.3); else 0</td>
+</tr>
+<tr>
+<td>degree</td>
+<td>levels MBBS=1, MD/MS/DNB=2, DM/MCh=3. At or above the required level → 1.0; one level below → 0.5; else 0</td>
+</tr>
+<tr>
+<td>experience</td>
+<td>min(years / required years, 1). <strong>Leave is never deducted.</strong> Years are stated clinical practice years.</td>
+</tr>
+<tr>
+<td>skills</td>
+<td>matched required skills / number of required skills</td>
+</tr>
+</tbody>
+</table>
+<p>Worked example (C01 for J1 Cardiologist): exact specialty (0.40) + DM meets DM (0.20) + 14 years ≥ 5 (0.20) + 2 of 4 skills (0.10) = <strong>90.00</strong>.</p>
+<h3>7.3 Ranking and explanation</h3>
+<p>Candidates are sorted by score descending, with ties broken by <code>candidate_id</code>. Each candidate gets two lines:</p>
+<pre><code>Specialty Cardiology (exact match); degree DM (meets DM-level requirement).
+Clinical experience 14 yrs vs 5 required; skills matched 2/4 (echocardiography, tmt).
+</code></pre>
+<p>The explanation is generated from the same values that produced the score, so it cannot contradict the score. It never mentions gaps.</p>
+<h3>7.4 Fairness report</h3>
+<p>The group label is used <strong>only after ranking</strong>. For each job:
+- <strong>selection rate</strong> = number of the group in the top 10 / group size;
+- <strong>disparity ratio</strong> = min(rate A, rate B) / max(rate A, rate B). Below 0.8, the four-fifths reference, the row is flagged.
+- An <code>ALL</code> row pools the five jobs.</p>
+<p>Per-job ratios move a lot because the groups are small (17 and 13 candidates). They are reported as measured and never tuned. This is a synthetic demonstration, not a certification.</p>
+<h3>7.5 Invariance checks</h3>
+<ul>
+<li><code>maternity_invariance_check</code>: for <strong>every</strong> candidate × <strong>every</strong> job (150 pairs), score a copy with ≥12 months of maternity leave and a copy with none. The scores must be identical. The result is 0 mismatches.</li>
+<li><code>group_invariance_check</code>: swap GroupA and GroupB for everyone. All five rankings must be unchanged.</li>
+</ul>
+<hr />
+<h2>8. <code>run_demo.py</code></h2>
+<p>The demo runs eight numbered sections: (1) build the corpus, (2) initialise the retriever, (3) run all 40 questions with a per-case table, (4) print the metrics table, summary and known failure, (5) show two sample answers (one answered, one refused), (6) show the top 5 candidates per job (<code>--full-rankings</code> prints all 30), (7) print the fairness report, and (8) print the maternity-gap and group-swap invariance results.</p>
+<p>The exit code is 0 if the invariance check passes.</p>
+<hr />
+<h2>9. Tests (<code>tests/test_numeric_guard.py</code>, 17 tests)</h2>
+<table>
+<thead>
+<tr>
+<th>Test</th>
+<th>Proves</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>extract_numbers_normalises_indian_grouping</code></td>
+<td><code>7,50,000</code> → <code>750000</code></td>
+</tr>
+<tr>
+<td><code>grounded_numbers_are_accepted</code></td>
+<td>correct figure + correct citation passes</td>
+</tr>
+<tr>
+<td><code>ungrounded_numbers_are_rejected</code></td>
+<td>an invented figure is blocked</td>
+</tr>
+<tr>
+<td><code>numbers_from_uncited_documents_are_rejected</code></td>
+<td>a B.Tech figure that exists in the corpus is still blocked when citing the MBBS notice</td>
+</tr>
+<tr>
+<td><code>numbers_without_any_citation_are_rejected</code> / <code>unknown_citation_is_rejected</code></td>
+<td>citations are mandatory and must exist</td>
+</tr>
+<tr>
+<td><code>wrong_session_number_with_correct_citation_is_rejected</code></td>
+<td>a 2026-27 figure cannot pass while citing the 2025-26 notice</td>
+</tr>
+<tr>
+<td><code>wrong_session_document_citation_is_rejected</code></td>
+<td>a grounded number from a wrong-session document is still blocked</td>
+</tr>
+<tr>
+<td><code>pipeline_answer_is_grounded_and_session_correct</code></td>
+<td>end to end: the right figure, the right citation, no other-session figure</td>
+</tr>
+<tr>
+<td><code>unsupported_detail</code> / <code>missing_session</code> / <code>missing_bond_document</code> / <code>unknown_college</code> refused</td>
+<td>each refusal path</td>
+</tr>
+<tr>
+<td><code>refusal_contains_no_figures</code></td>
+<td>refusals never leak numbers</td>
+</tr>
+<tr>
+<td><code>maternity_leave_does_not_affect_scores</code> (+ explicit single-candidate version)</td>
+<td>150 pairs identical</td>
+</tr>
+<tr>
+<td><code>group_label_does_not_affect_ranking</code></td>
+<td>group swap changes nothing</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>10. Determinism, and how to extend</h2>
+<p><strong>Determinism.</strong> Hashing uses blake2b; resumes use a fixed seed; every sort has a tie-breaker; dicts keep insertion order. The demo was run twice with different <code>PYTHONHASHSEED</code> values and the outputs were byte-identical.</p>
+<p><strong>Swapping in real components (each disabled by default; the guard stays the final gate):</strong></p>
+<table>
+<thead>
+<tr>
+<th>Replace</th>
+<th>With</th>
+<th>Where</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>HashedNgramVectorizer</code></td>
+<td>a local multilingual embedding model</td>
+<td>same <code>vectorize()</code> / <code>cosine()</code> interface in <code>HybridRetriever</code></td>
+</tr>
+<tr>
+<td>template composition (§4.8)</td>
+<td>a local LLM of 8B parameters or smaller via Hugging Face or Ollama, prompted with the evidence only</td>
+<td>the composition step inside <code>GroundedQA.answer</code></td>
+</tr>
+<tr>
+<td>RRF only</td>
+<td>RRF, then a cross-encoder re-ranker on the top 20</td>
+<td>after <code>retrieve()</code></td>
+</tr>
+<tr>
+<td>alias dictionary</td>
+<td>a curated transliteration lexicon + "did you mean" confirmation</td>
+<td><code>ALIASES</code>, <code>detect_colleges</code></td>
+</tr>
+<tr>
+<td>whole-document retrieval</td>
+<td>table-aware chunks carrying state/quota/session/college metadata</td>
+<td><code>data.py</code> + <code>BM25Index</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>11. Mapping to the brief</h2>
+<table>
+<thead>
+<tr>
+<th>Brief requirement</th>
+<th>Where</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>E1: at least 25 documents, 6 colleges × 2 sessions, 4 bonds, noise</td>
+<td><code>data.build_corpus</code> (28 documents)</td>
+</tr>
+<tr>
+<td>E1: BM25 + dense + fusion + session filter</td>
+<td><code>BM25Index</code>, <code>HashedNgramVectorizer</code>, <code>reciprocal_rank_fusion</code>, <code>candidate_ids</code></td>
+</tr>
+<tr>
+<td>E1: cite IDs, refuse, numeric guard</td>
+<td><code>GroundedQA.answer</code>, <code>verify_numbers</code></td>
+</tr>
+<tr>
+<td>E2: 40 questions, at least 10 Romanised, at least 8 unanswerable</td>
+<td><code>data.build_eval_cases</code> (18 Romanised, 10 unanswerable)</td>
+</tr>
+<tr>
+<td>E2: 5 metrics in one table + an unfixed failure</td>
+<td><code>evaluate.compute_metrics</code>, <code>KNOWN_UNFIXED_FAILURE</code></td>
+</tr>
+<tr>
+<td>E3: 30 resumes, 5 jobs, score + 2-line explanation</td>
+<td><code>build_resumes</code>, <code>build_jobs</code>, <code>rank_candidates</code></td>
+</tr>
+<tr>
+<td>E3: fairness report + maternity invariance</td>
+<td><code>fairness_report</code>, <code>maternity_invariance_check</code></td>
+</tr>
+<tr>
+<td>E4: one command, guard tests, typed code, one-page README</td>
+<td><code>run_demo.py</code>, <code>tests/</code>, type hints throughout, <code>README.md</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>12. Questions a reviewer is likely to ask</h2>
+<ul>
+<li><strong>"Why not just use an LLM?"</strong> The brief says a wrong fee is worse than no answer. Extractive templating gives exact figures. An LLM can be added later for phrasing and multilingual replies, with the guard still the final gate.</li>
+<li><strong>"Isn't the guard redundant if you copy values?"</strong> In this version it almost always passes. It exists so that the guarantee does not depend on the generator. Tests prove that it blocks invented, uncited and wrong-session numbers.</li>
+<li><strong>"Why is Recall@5 = 1.0?"</strong> The corpus has 28 short documents and the session filter removes six of them. Real PDFs will score lower; the Exhibit 4 pilot measured 0.71.</li>
+<li><strong>"What stops a near-miss answer?"</strong> The coverage check (§4.7). A question about any detail that is not in the evidence is refused, even when the college and session match.</li>
+<li><strong>"Could maternity leave leak in through experience years?"</strong> No. Experience is stated clinical years and leave is never subtracted. The scorer cannot see leave fields at all (§7.1). The invariance test covers all 150 pairs.</li>
+</ul></body></html>
