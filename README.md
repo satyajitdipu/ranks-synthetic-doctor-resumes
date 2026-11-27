@@ -18,11 +18,11 @@ For a full technical walkthrough with real traces, see `docs/HOW_IT_WORKS.md`.
 ## Requirements and commands
 Python 3.10 or later, standard library only. You don't need `pip install`, a GPU, internet access or an API key. Run from the folder that contains `cgprr_prototype/`:
 ```
-python cgprr_prototype/run_demo.py                  # add --full-rankings to print all 30 candidates per job
+python run_demo.py                  # add --full-rankings to print all 30 candidates per job
 python -m unittest discover -s cgprr_prototype/tests
-python cgprr_prototype/chat.py                      # chat with the bot (add --debug to see retrieval + guard)
-python cgprr_prototype/evaluate.py                  # evaluation only
-python cgprr_prototype/matcher.py                   # full rankings and fairness only
+python chat.py                      # chat with the bot (add --debug to see retrieval + guard)
+python evaluate.py                  # evaluation only
+python matcher.py                   # full rankings and fairness only
 ```
 
 ## Real vs synthetic or stubbed
