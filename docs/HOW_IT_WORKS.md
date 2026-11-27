@@ -348,9 +348,29 @@ The demo runs eight numbered sections: (1) build the corpus, (2) initialise the 
 
 The exit code is 0 if the invariance check passes.
 
+### 8.1 `chat.py` – talking to the bot
+
+```
+python cgprr_prototype/chat.py            # interactive (type 'help' or 'exit')
+python cgprr_prototype/chat.py --debug    # also shows retrieval ranks and the numeric guard
+```
+
+A thin conversational layer sits on top of `GroundedQA`. **Every figure still comes from `GroundedQA.answer()`**, so citations, refusals and the numeric guard apply unchanged. `evaluate.py` does not use this layer, so the metrics are identical with or without it.
+
+| User types | What the chat layer does |
+|---|---|
+| `fees` | No college named → asks "Which college do you mean?" and remembers the question; the next reply `aravalli` completes it |
+| `deposite`, `tution` | Fixes spelling of **topic** words only (difflib, cutoff 0.75) and shows "(corrected: deposite -> deposit)" |
+| `colles name`, `colleges`, `help` | Lists the colleges and topics from the corpus metadata |
+| `and hostel?` after an answer | Follow-up: reuses the last college (and session) and shows "(still about …)" |
+| `Kaberi hostel fee 2026-27` | Near-miss college name → asks "Did you mean Kaveri Medical College? (yes / no)". It answers **only after "yes"**. |
+| `Himalaya medical college fees` | Unknown college → "I don't have documents for that college". It is never mapped onto a known college. |
+
+The confirmation step is the safe fix for the Q30 failure (§6.4). The chat recovers "Kaberi" because a human confirms the match. The evaluation pipeline still refuses it, because silently guessing college names would weaken refusals. `tests/test_chat.py` (8 tests) covers each row of this table.
+
 ---
 
-## 9. Tests (`tests/test_numeric_guard.py`, 17 tests)
+## 9. Tests (`tests/test_numeric_guard.py` 17 tests + `tests/test_chat.py` 8 tests)
 
 | Test | Proves |
 |---|---|
