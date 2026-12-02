@@ -1,4 +1,4 @@
-# CGPRR Part E: Grounded QA and Resume Matching Prototype
+# Grounded QA and Resume Matching
 
 **Purpose.** This is a small, deterministic prototype that runs on the CPU only. It (E1) answers fee and service-bond questions about medical colleges. Questions can be in English or in Romanised Hindi or Bengali. Every answer cites the documents it uses and passes a numeric guard. It (E2) evaluates that pipeline on 40 cases. It (E3) ranks synthetic doctor resumes against 5 jobs, produces a fairness report and checks that maternity leave cannot change a score.
 

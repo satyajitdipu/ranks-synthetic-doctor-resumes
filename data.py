@@ -1,4 +1,4 @@
-"""Synthetic data for the CGPRR Part E prototype.
+"""Synthetic data for the grounded QA and resume matching prototype.
 
 Everything in this module is SYNTHETIC. College names, fees, bond terms,
 resumes and job descriptions are invented for demonstration purposes and do

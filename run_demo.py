@@ -1,4 +1,4 @@
-"""E4 - End-to-end runner for the CGPRR Part E prototype.
+"""End-to-end runner for the grounded QA and resume matching prototype.
 
 Usage (from the project root):
     python cgprr_prototype/run_demo.py               # full demo

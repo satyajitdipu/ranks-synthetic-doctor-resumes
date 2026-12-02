@@ -1,4 +1,4 @@
-# How the CGPRR Part E prototype works
+# How the grounded QA and resume matching prototype works
 
 This document explains the code in detail: what each module does, how a question becomes a cited answer, how the numeric guard and refusals work, how the metrics are computed, and how resume matching stays fair. The short `README.md` covers setup only. All example outputs here are copied from real runs of this code.
 

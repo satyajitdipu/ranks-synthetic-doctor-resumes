@@ -209,7 +209,7 @@ def main(argv: list[str]) -> int:
         print(f"Bot: {chat.respond(' '.join(args))}")
         return 0
 
-    print("CGPRR Counsellor Assist - offline prototype (synthetic data). Type 'help' or 'exit'.")
+    print("Counsellor Assist - offline prototype (synthetic data). Type 'help' or 'exit'.")
     print(HELP_TEXT)
     while True:
         try:
